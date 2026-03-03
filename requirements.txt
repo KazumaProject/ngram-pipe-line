@@ -1,0 +1,7 @@
+# tokenizer (recommended)
+fugashi
+unidic-lite
+
+# optional alternative tokenizer
+# sudachipy
+# sudachidict_core
