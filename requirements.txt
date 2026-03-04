@@ -1,3 +1,5 @@
+pip install -U datasets pyarrow
+
 # tokenizer (recommended)
 fugashi
 unidic-lite

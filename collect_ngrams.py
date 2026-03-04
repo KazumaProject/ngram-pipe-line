@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Tuple
+from typing import Callable, Dict, Iterator, List, Tuple
 
 
 # ============================================================
@@ -42,7 +44,15 @@ def _is_bullet_line(line: str) -> bool:
     return bool(_BULLET_PREFIX_RE.match(line))
 
 
-def iter_sentences_from_txt_robust(path: Path, *, max_buf_chars: int = 20000) -> Iterator[str]:
+ProgressHook = Callable[[int, int], None]  # (line_no, bytes_read_total)
+
+
+def iter_sentences_from_txt_robust(
+    path: Path,
+    *,
+    max_buf_chars: int = 20000,
+    progress_hook: ProgressHook | None = None,
+) -> Iterator[str]:
     """
     Heuristics:
       - Split at 。！？!? only when NOT inside brackets/quotes.
@@ -52,6 +62,9 @@ def iter_sentences_from_txt_robust(path: Path, *, max_buf_chars: int = 20000) ->
     stack: List[str] = []
     buf: List[str] = []
     buf_len = 0
+
+    line_no = 0
+    bytes_read_total = 0
 
     def norm_and_yield(s: str) -> Iterator[str]:
         s = re.sub(r"\s+", " ", s).strip()
@@ -85,6 +98,12 @@ def iter_sentences_from_txt_robust(path: Path, *, max_buf_chars: int = 20000) ->
 
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for raw in f:
+            line_no += 1
+            # bytes progress (approx but stable)
+            bytes_read_total += len(raw.encode("utf-8", "ignore"))
+            if progress_hook is not None:
+                progress_hook(line_no, bytes_read_total)
+
             line = raw.rstrip("\n")
             if not line.strip():
                 yield from flush_all()
@@ -94,6 +113,7 @@ def iter_sentences_from_txt_robust(path: Path, *, max_buf_chars: int = 20000) ->
                 yield from flush_all()
                 text = line.strip()
             else:
+                # NOTE: ここで行末にスペースを足すため、Tokenizer が空白トークンを返すケースがある
                 text = line.strip() + " "
 
             for ch in text:
@@ -195,6 +215,7 @@ class Tok:
     surface: str
     start: int  # char start (inclusive)
     end: int    # char end (exclusive)
+    pos0: str = ""  # 品詞大分類（例: "助詞"）
 
 
 class Tokenizer:
@@ -204,7 +225,7 @@ class Tokenizer:
 
 class CharTokenizer(Tokenizer):
     def tokenize(self, text: str) -> List[Tok]:
-        return [Tok(surface=ch, start=i, end=i + 1) for i, ch in enumerate(text)]
+        return [Tok(surface=ch, start=i, end=i + 1, pos0="char") for i, ch in enumerate(text)]
 
 
 class FugashiTokenizer(Tokenizer):
@@ -219,6 +240,24 @@ class FugashiTokenizer(Tokenizer):
             )
         self.tagger = Tagger()
 
+    def _get_pos0(self, w) -> str:
+        # unidic-lite の場合、w.feature.pos1 があることが多い
+        try:
+            pos1 = getattr(getattr(w, "feature", None), "pos1", "")
+            if pos1:
+                return str(pos1)
+        except Exception:
+            pass
+        # 予備：feature を文字列化して先頭カンマ区切りを使う
+        try:
+            feat = getattr(w, "feature", "")
+            s = str(feat)
+            if s:
+                return s.split(",")[0]
+        except Exception:
+            pass
+        return ""
+
     def tokenize(self, text: str) -> List[Tok]:
         toks: List[Tok] = []
         for w in self.tagger(text):
@@ -229,7 +268,7 @@ class FugashiTokenizer(Tokenizer):
                 idx = text.find(surf, cursor)
                 start = idx if idx >= 0 else cursor
             end = int(start) + len(surf)
-            toks.append(Tok(surface=surf, start=int(start), end=end))
+            toks.append(Tok(surface=surf, start=int(start), end=end, pos0=self._get_pos0(w)))
         return toks
 
 
@@ -250,7 +289,13 @@ class SudachiTokenizer(Tokenizer):
     def tokenize(self, text: str) -> List[Tok]:
         toks: List[Tok] = []
         for m in self.tk.tokenize(text, self.mode):
-            toks.append(Tok(surface=m.surface(), start=m.begin(), end=m.end()))
+            pos = ""
+            try:
+                p = m.part_of_speech()
+                pos = p[0] if p else ""
+            except Exception:
+                pos = ""
+            toks.append(Tok(surface=m.surface(), start=m.begin(), end=m.end(), pos0=pos))
         return toks
 
 
@@ -272,22 +317,64 @@ def _span_to_token_range(toks: List[Tok], start: int, end: int) -> Tuple[int, in
     return (ti0, ti1)
 
 
-def _join_surfaces(toks: List[Tok]) -> str:
-    return "".join(t.surface for t in toks)
+# ============================================================
+# n-gram token filtering:
+#  - drop spaces / numbers
+#  - if token-count>=3 and leading token is particle, drop ONLY the leading particle
+# ============================================================
+
+_NUM_TOKEN_RE = re.compile(r"^[0-9０-９]+$")
+
+
+def _is_noise_ngram_token(surf: str) -> bool:
+    if not surf or surf.strip() == "":
+        return True
+    if _NUM_TOKEN_RE.match(surf):
+        return True
+    return False
+
+
+def _is_particle_token(tok: Tok) -> bool:
+    return tok.pos0 == "助詞"
+
+
+def _maybe_drop_leading_particle(picked: List[Tok], *, min_len: int = 3) -> List[Tok]:
+    if len(picked) >= min_len and picked and _is_particle_token(picked[0]):
+        return picked[1:]
+    return picked
+
+
+def _join_surfaces_filtered(toks: List[Tok]) -> str:
+    return "".join(t.surface for t in toks if not _is_noise_ngram_token(t.surface))
 
 
 def _token_ngram_left(toks: List[Tok], ti_end: int, n: int) -> str:
     if n <= 0 or ti_end < 0:
         return ""
-    s = max(0, ti_end - n + 1)
-    return _join_surfaces(toks[s:ti_end + 1])
+    picked: List[Tok] = []
+    i = ti_end
+    while i >= 0 and len(picked) < n:
+        t = toks[i]
+        if not _is_noise_ngram_token(t.surface):
+            picked.append(t)
+        i -= 1
+    picked.reverse()
+    picked = _maybe_drop_leading_particle(picked, min_len=3)
+    return _join_surfaces_filtered(picked)
 
 
 def _token_ngram_right(toks: List[Tok], ti_start: int, n: int) -> str:
     if n <= 0 or ti_start < 0:
         return ""
-    e = min(len(toks), ti_start + n)
-    return _join_surfaces(toks[ti_start:e])
+    picked: List[Tok] = []
+    i = ti_start
+    while i < len(toks) and len(picked) < n:
+        t = toks[i]
+        if not _is_noise_ngram_token(t.surface):
+            picked.append(t)
+        i += 1
+    picked = _maybe_drop_leading_particle(picked, min_len=3)
+    return _join_surfaces_filtered(picked)
 
 
 # ============================================================
@@ -390,6 +477,104 @@ def _merge_targets(
 
 
 # ============================================================
+# Progress
+# ============================================================
+
+def _fmt_bytes(n: int) -> str:
+    # 1024-based
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    x = float(n)
+    for u in units:
+        if x < 1024.0 or u == units[-1]:
+            if u == "B":
+                return f"{int(x)}{u}"
+            return f"{x:.2f}{u}"
+        x /= 1024.0
+    return f"{n}B"
+
+
+@dataclass
+class Progress:
+    total_bytes: int
+    enabled: bool
+    every_lines: int
+    every_sec: float
+
+    start_t: float = 0.0
+    last_t: float = 0.0
+    last_line_reported: int = 0
+
+    # live stats
+    bytes_read: int = 0
+    lines: int = 0
+    sentences: int = 0
+    matches: int = 0
+    last_target: str = ""
+
+    def start(self) -> None:
+        self.start_t = time.monotonic()
+        self.last_t = self.start_t
+
+    def on_line(self, line_no: int, bytes_read_total: int) -> None:
+        if not self.enabled:
+            return
+        self.lines = line_no
+        self.bytes_read = bytes_read_total
+        self._maybe_report(force=False)
+
+    def on_sentence(self) -> None:
+        self.sentences += 1
+        self._maybe_report(force=False)
+
+    def on_match_written(self, target: str, total_written: int) -> None:
+        self.matches = total_written
+        self.last_target = target
+        self._maybe_report(force=False)
+
+    def finish(self) -> None:
+        if not self.enabled:
+            return
+        self._maybe_report(force=True)
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
+    def _maybe_report(self, *, force: bool) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        time_ok = (now - self.last_t) >= self.every_sec
+        lines_ok = (self.lines - self.last_line_reported) >= self.every_lines
+
+        if not force and not (time_ok and lines_ok):
+            return
+
+        elapsed = max(1e-6, now - self.start_t)
+        sps = self.sentences / elapsed
+        mps = self.matches / elapsed
+
+        pct = 0.0
+        if self.total_bytes > 0:
+            pct = min(100.0, (self.bytes_read / self.total_bytes) * 100.0)
+
+        msg = (
+            f"\r[progress] "
+            f"bytes={_fmt_bytes(self.bytes_read)}/{_fmt_bytes(self.total_bytes)} ({pct:5.1f}%) "
+            f"lines={self.lines:,} sents={self.sentences:,} matches={self.matches:,} "
+            f"sents/s={sps:,.1f} matches/s={mps:,.1f}"
+        )
+        if self.last_target:
+            msg += f" last_target={self.last_target}"
+
+        # pad to overwrite previous
+        msg += " " * 10
+
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+        self.last_t = now
+        self.last_line_reported = self.lines
+
+
+# ============================================================
 # Main
 # ============================================================
 
@@ -432,11 +617,30 @@ def main() -> None:
         help="Remove symbols/punctuations from left_ngram/right_ngram only (except 'ー').",
     )
 
+    # progress
+    ap.add_argument("--progress", action="store_true", help="Show progress to stderr.")
+    ap.add_argument("--progress_every_lines", type=int, default=5000, help="Progress refresh requires at least this many new lines.")
+    ap.add_argument("--progress_every_sec", type=float, default=1.0, help="Progress refresh requires at least this many seconds.")
+
     args = ap.parse_args()
 
     corpus_path = Path(args.corpus)
     if not corpus_path.exists():
         raise SystemExit(f"corpus not found: {corpus_path}")
+
+    total_bytes = 0
+    try:
+        total_bytes = corpus_path.stat().st_size
+    except Exception:
+        total_bytes = 0
+
+    prog = Progress(
+        total_bytes=total_bytes,
+        enabled=bool(args.progress),
+        every_lines=max(1, int(args.progress_every_lines)),
+        every_sec=max(0.05, float(args.progress_every_sec)),
+    )
+    prog.start()
 
     legacy = Path(args.targets_txt) if args.targets_txt else None
     left_txt = Path(args.targets_left_txt) if args.targets_left_txt else None
@@ -508,8 +712,18 @@ def main() -> None:
         nonlocal total_written
         per_target_count[target] = per_target_count.get(target, 0) + 1
         total_written += 1
+        prog.on_match_written(target, total_written)
 
-    for sent in iter_sentences_from_txt_robust(corpus_path, max_buf_chars=args.max_buf_chars):
+    def on_line(line_no: int, bytes_read_total: int) -> None:
+        prog.on_line(line_no, bytes_read_total)
+
+    for sent in iter_sentences_from_txt_robust(
+        corpus_path,
+        max_buf_chars=args.max_buf_chars,
+        progress_hook=on_line if args.progress else None,
+    ):
+        prog.on_sentence()
+
         if args.max_total > 0 and total_written >= args.max_total:
             break
 
@@ -528,11 +742,9 @@ def main() -> None:
                     continue
                 seen_pairs.add(key)
 
-            # contexts: if max=0 => empty (as requested)
             left_ctx = _tail(sent[:start], args.left_context_max) if args.left_context_max > 0 else ""
             right_ctx = _head(sent[end:], args.right_context_max) if args.right_context_max > 0 else ""
 
-            # token-based ngrams
             left_ng = ""
             right_ng = ""
 
@@ -543,12 +755,14 @@ def main() -> None:
             if (mask & MASK_RIGHT) and args.right_ngram > 0:
                 right_ng = _token_ngram_right(toks, ti0, args.right_ngram)
 
-            # strip symbols from ngrams only
             if args.strip_symbols:
                 left_ng = strip_symbols_except_choon(left_ng)
                 right_ng = strip_symbols_except_choon(right_ng)
 
-            # fixed window (char-based)
+            # last safety: remove any whitespace that slipped in
+            left_ng = re.sub(r"\s+", "", left_ng)
+            right_ng = re.sub(r"\s+", "", right_ng)
+
             window_text = ""
             window_left = ""
             window_right = ""
@@ -595,6 +809,8 @@ def main() -> None:
 
     for fp in writers.values():
         fp.close()
+
+    prog.finish()
 
     print(
         f"done: matches_written={total_written} out_dir={out_dir} "
